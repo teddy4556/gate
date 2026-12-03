@@ -20,12 +20,6 @@
 > **NAS 侧主时钟**：Hermes cron `ca5216509456`（`7 */6 * * *`，Asia/Shanghai）每 6 小时调
 > `POST /repos/teddy4556/gate/actions/workflows/check.yml/dispatches`（`ref=main`），
 > 自带失败重试 3 轮 + 产物时间戳核对 + 静默告警（健康期不打扰，故障才出声）。
->
-> | 用途 | 地址 |
-> | :--- | :--- |
-> | 订阅（edgetunnel 自定义优选 IP） | `https://teddy4556.github.io/gate/nodes.txt` |
-> | 仪表盘 | `https://teddy4556.github.io/gate/` |
-> | 结构化数据 | `https://teddy4556.github.io/gate/data.json` |
 
 ---
 
