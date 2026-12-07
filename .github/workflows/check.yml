@@ -75,6 +75,7 @@ jobs:
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '300' }}
           MIN_SUCCESS_RATIO: '0'
           MAX_DATACENTER_PER_COUNTRY: '3'
+          MAX_RESIDENTIAL_PER_COUNTRY: '50'
           CHECK_DEADLINE: '1500'
         run: python vpngate.py
 
