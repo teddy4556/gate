@@ -459,6 +459,8 @@ def select_pool_candidates(servers: Any, max_age_h: float, now: datetime | None 
                 "config_path": config_path,
                 "ping": _as_int(server.get("ping_ms")),
                 "score": _as_int(server.get("score")),
+                "sessions": _as_int(server.get("num_vpn_sessions")),
+                "speed_bps": _as_int(server.get("speed_bps")),
             }
         )
     return candidates
@@ -688,6 +690,9 @@ class Node:
     country_code: str
     ping: int | None = None
     score: int | None = None
+    # 池侧质量信号（官方 CSV 源没有这两个字段 → None；不影响原有行为）
+    sessions: int | None = None
+    speed_bps: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -698,6 +703,8 @@ class Node:
             "country_code": self.country_code,
             "ping": self.ping,
             "score": self.score,
+            "sessions": self.sessions,
+            "speed_bps": self.speed_bps,
         }
 
 
@@ -736,6 +743,8 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
                 score=row.get("score"),
+                sessions=row.get("sessions"),
+                speed_bps=row.get("speed_bps"),
             )
         )
     return nodes
@@ -947,6 +956,29 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
 # ---------------------------------------------------------------------------
 # 产物
 # ---------------------------------------------------------------------------
+def quality_sort_key(node: dict[str, Any]) -> tuple:
+    """节点质量排序键（升序 = 越好排前面）。
+
+    优先级:
+      ① 住宅优先 —— 住宅出口比机房/未知更干净
+      ② score 降序 —— VPN Gate 官方分。实测它与检测侧延迟相关系数 r=+0.515,
+         是池侧唯一有中等相关性的信号（speed_bps / num_vpn_sessions 与延迟几乎无关）
+      ③ latency_ms 升序 —— 同批内部相对快慢。★ 注意它测的是「检测 Worker 所在
+         CF 边缘 → 出口」的往返（实测 colo 全在 CMH/ORD 芝加哥），不是用户视角，
+         绝对值不可跨批次比较，只用于同批内部排序
+      ④ 未知字段（sessions / speed_bps / score 为 None）排后面，不当 0 处理
+
+    sessions / speed_bps 不参与排序（实测与延迟无关），但写进产物供下游挑。
+    """
+    return (
+        node.get("residential") != "residential",
+        node.get("score") is None,
+        -(node.get("score") or 0),
+        node.get("latency_ms") is None,
+        node.get("latency_ms") or 0,
+    )
+
+
 def sanitize_remark(text: str) -> str:
     """备注会出现在 nodes.txt 的 `入口#备注$链接` 里，去掉分隔符与换行。"""
     return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
@@ -978,9 +1010,7 @@ def build_outputs(
         group["residential"] = sum(1 for n in group["nodes"] if n.get("residential") == "residential")
         group["datacenter"] = sum(1 for n in group["nodes"] if n.get("residential") == "datacenter")
         group["unknown"] = group["count"] - group["residential"] - group["datacenter"]
-        group["nodes"].sort(
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0)
-        )
+        group["nodes"].sort(key=quality_sort_key)
 
     stats = {
         "raw_nodes": raw_count,
@@ -1026,10 +1056,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     per_country: list[tuple[str, list[dict[str, Any]]]] = []
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
-        nodes = sorted(
-            group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
-        )
+        nodes = sorted(group["nodes"], key=quality_sort_key)
         residential = [n for n in nodes if n.get("residential") == "residential"]
         others = [n for n in nodes if n.get("residential") != "residential"]
         chosen = residential[: cfg.max_residential_per_country] + others[: cfg.max_datacenter_per_country]
