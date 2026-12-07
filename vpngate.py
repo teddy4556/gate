@@ -25,7 +25,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
 
@@ -52,6 +52,22 @@ DEFAULT_VPNGATE_MIRROR = (
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 )
 DEFAULT_OPTIMAL_API = ""
+
+# ---------------------------------------------------------------------------
+# 滚动池取源（可选，USE_POOL=1 开启）
+#
+# 为什么需要它：官方 API 每次只返回一扇随机窄窗（~85 条），且会轮换 —— 实测两批之间
+# 的 hostname 交集只有 2 个，所以「每批能测到的节点」远小于池子真实规模。
+# 滚动池由第三方仓 7 天累积观测，把 config 拆成独立文件按 sha 存放，
+# servers.json 里只留 path 引用 —— 因此不能直接当 VPNGATE_MIRROR 用（config_b64 全空），
+# 必须逐条补拉 config 再映射成上游 row 格式。
+# ---------------------------------------------------------------------------
+DEFAULT_POOL_SERVERS = (
+    "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/servers.json"
+)
+DEFAULT_POOL_CONFIG_BASE = "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/"
+DEFAULT_POOL_MAX_AGE_H = 24.0
+DEFAULT_POOL_CONFIG_CONCURRENCY = 16
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -164,6 +180,17 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
     if value < minimum:
         raise ConfigError(f"{name} 不能小于 {minimum}，当前值：{value}")
     return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} 需要是布尔值（1/0/true/false/yes/no/on/off），当前值：{raw!r}")
 
 
 def normalize_worker_base(raw: str) -> str:
@@ -292,6 +319,12 @@ class Config:
     min_success_ratio: float
     max_residential_per_country: int
     max_datacenter_per_country: int
+    # 滚动池取源（带默认值；USE_POOL 默认开启，可设 USE_POOL=0 一键退回纯官方源）
+    use_pool: bool = True
+    pool_servers: str = DEFAULT_POOL_SERVERS
+    pool_config_base: str = DEFAULT_POOL_CONFIG_BASE
+    pool_max_age_h: float = DEFAULT_POOL_MAX_AGE_H
+    pool_config_concurrency: int = DEFAULT_POOL_CONFIG_CONCURRENCY
 
     @classmethod
     def load(cls) -> "Config":
@@ -326,6 +359,13 @@ class Config:
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
+            use_pool=_env_bool("USE_POOL", True),
+            pool_servers=os.environ.get("POOL_SERVERS", DEFAULT_POOL_SERVERS).strip() or DEFAULT_POOL_SERVERS,
+            pool_config_base=(
+                os.environ.get("POOL_CONFIG_BASE", DEFAULT_POOL_CONFIG_BASE).strip() or DEFAULT_POOL_CONFIG_BASE
+            ),
+            pool_max_age_h=_env_float("POOL_MAX_AGE_H", DEFAULT_POOL_MAX_AGE_H, minimum=0.0),
+            pool_config_concurrency=_env_int("POOL_CONFIG_CONCURRENCY", DEFAULT_POOL_CONFIG_CONCURRENCY, minimum=1),
         )
 
 
@@ -357,7 +397,145 @@ def make_session(pool_size: int = 32, retries: int = 2) -> requests.Session:
 # ---------------------------------------------------------------------------
 # 数据抓取与解析
 # ---------------------------------------------------------------------------
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    """把池里的 ISO8601 时间戳解析成 aware datetime；失败返回 None。"""
+    if not raw:
+        return None
+    try:
+        text = str(raw).strip().replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def select_pool_candidates(servers: Any, max_age_h: float, now: datetime | None = None) -> list[dict[str, Any]]:
+    """从池 servers 列表里筛出候选：TCP 探测 + 池侧 reachable + 近 max_age_h 见过。
+
+    池字段与官方 CSV 不同名（country_code / country_name / ping_ms），
+    且 config 只是 path 引用 —— 这里只做筛选，config 留给 fetch_pool_configs 补拉。
+    """
+    if not isinstance(servers, list):
+        return []
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max_age_h) if max_age_h > 0 else None
+    candidates: list[dict[str, Any]] = []
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        host = str(server.get("hostname") or "").strip()
+        ip = str(server.get("ip") or "").strip()
+        if not host or not ip:
+            continue
+        # 只要 TCP 探测的（UDP 探测的没有 SSTP 端口）
+        if str(server.get("probe_reason") or "").strip().lower() != "tcp":
+            continue
+        probe = server.get("tcp_probe")
+        if not isinstance(probe, dict) or str(probe.get("status") or "").strip().lower() != "reachable":
+            continue
+        if cutoff is not None:
+            last_seen = _parse_iso_utc(server.get("last_seen_at"))
+            if last_seen is None or last_seen < cutoff:
+                continue
+        config = server.get("config")
+        config_path = str(config.get("path") or "").strip() if isinstance(config, dict) else ""
+        if not config_path:
+            continue
+        candidates.append(
+            {
+                "host": host,
+                "ip": ip,
+                "country_long": str(server.get("country_name") or "").strip(),
+                "country_short": str(server.get("country_code") or "").strip().upper(),
+                "config_path": config_path,
+                "ping": _as_int(server.get("ping_ms")),
+                "score": _as_int(server.get("score")),
+            }
+        )
+    return candidates
+
+
+def fetch_pool_configs(
+    candidates: list[dict[str, Any]],
+    cfg: Config,
+    session: requests.Session,
+) -> list[dict[str, Any]]:
+    """并发补拉每条候选的 OpenVPN 配置，把 config_path 换成 config_b64。
+
+    拉不到配置的条目直接丢弃（拿不到 proto/remote 就无法判定 SSTP 端口）。
+    """
+    rows: list[dict[str, Any]] = []
+    if not candidates:
+        return rows
+
+    base = cfg.pool_config_base.rstrip("/") + "/"
+
+    def grab(candidate: dict[str, Any]) -> dict[str, Any] | None:
+        url = base + candidate["config_path"].lstrip("/")
+        try:
+            resp = session.get(url, timeout=cfg.http_timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:  # noqa: BLE001 - 单条失败不影响整体
+            return None
+        if not isinstance(payload, dict):
+            return None
+        config_b64 = str(payload.get("openvpn_config_base64") or "").strip()
+        if not config_b64:
+            return None
+        row = {k: v for k, v in candidate.items() if k != "config_path"}
+        row["config_b64"] = config_b64
+        return row
+
+    with ThreadPoolExecutor(max_workers=max(1, cfg.pool_config_concurrency)) as executor:
+        for row in executor.map(grab, candidates):
+            if row is not None:
+                rows.append(row)
+    return rows
+
+
+def fetch_pool(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
+    """滚动池取源：servers.json → 筛选 → 补拉 config → 上游 row 格式。"""
+    log("VPN GATE", f"获取滚动池: {cfg.pool_servers}")
+    resp = session.get(cfg.pool_servers, timeout=max(cfg.http_timeout, 120.0))
+    resp.raise_for_status()
+    payload = resp.json()
+    servers = payload.get("servers") if isinstance(payload, dict) else payload
+    total = len(servers) if isinstance(servers, list) else 0
+
+    candidates = select_pool_candidates(servers, cfg.pool_max_age_h)
+    log(
+        "VPN GATE",
+        f"池内 {total} 条 → 近 {cfg.pool_max_age_h:.0f}h + TCP reachable 候选 {len(candidates)} 条",
+    )
+    if not candidates:
+        return [], "vpngate-pool(empty)"
+
+    rows = fetch_pool_configs(candidates, cfg, session)
+    log("VPN GATE", f"补拉 config 成功 {len(rows)} / {len(candidates)}")
+    return rows, "vpngate-pool(GeorgeXie2333/vpngate-list-mirror)"
+
+
 def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
+    if cfg.use_pool:
+        try:
+            rows, source = fetch_pool(cfg, session)
+            if rows:
+                log("VPN GATE", f"主源(滚动池) 获取到 {len(rows)} 个原始节点")
+                return rows, source
+            log("VPN GATE", "滚动池没有可用候选，降级到官方 API")
+        except Exception as exc:  # noqa: BLE001 - 池挂了要能退回官方源
+            log("VPN GATE", f"滚动池获取失败: {exc}，降级到官方 API")
+
     try:
         log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
         resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
@@ -890,7 +1068,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         offset = (offset + seg_size) % pool_size
         counters = {"residential": 0, "datacenter": 0, "unknown": 0}
         for local_index, node in enumerate(chosen):
-            link = f"sstp://vpn:***@{node['host']}:{node['port']}"
+            link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
             seen_links.add(link)
