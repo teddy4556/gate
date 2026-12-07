@@ -70,12 +70,11 @@ jobs:
       - name: Run pipeline
         env:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '12' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '300' }}
           MIN_SUCCESS_RATIO: '0'
           MAX_DATACENTER_PER_COUNTRY: '3'
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '12' }}
           CHECK_DEADLINE: '1500'
         run: python vpngate.py
 
