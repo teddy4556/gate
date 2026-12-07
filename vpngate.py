@@ -961,22 +961,41 @@ def quality_sort_key(node: dict[str, Any]) -> tuple:
 
     优先级:
       ① 住宅优先 —— 住宅出口比机房/未知更干净
-      ② score 降序 —— VPN Gate 官方分。实测它与检测侧延迟相关系数 r=+0.515,
-         是池侧唯一有中等相关性的信号（speed_bps / num_vpn_sessions 与延迟几乎无关）
-      ③ latency_ms 升序 —— 同批内部相对快慢。★ 注意它测的是「检测 Worker 所在
+      ② latency_ms 升序 —— 同批内部相对快慢。★ 注意它测的是「检测 Worker 所在
          CF 边缘 → 出口」的往返（实测 colo 全在 CMH/ORD 芝加哥），不是用户视角，
          绝对值不可跨批次比较，只用于同批内部排序
-      ④ 未知字段（sessions / speed_bps / score 为 None）排后面，不当 0 处理
+      ③ score 降序 —— 仅作同延迟下的 tie-breaker。★ 2026-12-07 实测纠正：
+         score 与 latency 是【正相关 r=+0.606】，即 score 高的节点反而更慢
+         （高分组 latency 中位 5974ms vs 低分组 3818ms）。score 是 VPN Gate 的
+         累积量（老节点分高，老节点也更慢更挤），所以绝不能拿它当主排序键。
+      ④ 未知字段（latency_ms / score 为 None）排后面，不当 0 处理
 
-    sessions / speed_bps 不参与排序（实测与延迟无关），但写进产物供下游挑。
+    ★ 曾经走过弯路：把 score 当主排序键（住宅 > score > latency），实测导致
+      latency 中位 3498→3696ms、最差节点 4869→8668ms、人均带宽 5.7→4.2Mbps。
+      已改回 latency 优先，score 退为 tie-breaker。
+
+    sessions / speed_bps 不参与排序（实测与延迟无关 r≈-0.077），
+    但写进产物、并在 nodes.txt 备注里显示带宽，供下游自己挑。
     """
     return (
         node.get("residential") != "residential",
-        node.get("score") is None,
-        -(node.get("score") or 0),
         node.get("latency_ms") is None,
         node.get("latency_ms") or 0,
+        node.get("score") is None,
+        -(node.get("score") or 0),
     )
+
+
+def format_bandwidth(speed_bps: Any) -> str:
+    """把池侧 speed_bps 格式化成备注里的带宽标签，如 `161M`。
+
+    实测 speed_bps 是【实测值不是标称档位】（171 条里只有 1 条能被 1e6 整除），
+    所以按 Mbps 取整显示即可。拿不到值时返回空串，备注里就不带这一段。
+    """
+    value = _as_int(speed_bps)
+    if value is None or value <= 0:
+        return ""
+    return f"{max(1, round(value / 1_000_000))}M"
 
 
 def sanitize_remark(text: str) -> str:
@@ -1103,7 +1122,12 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             counters[kind_key] += 1
             kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
             entry = segment[local_index % len(segment)]
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[kind_key]:02d}')}${link}")
+            # 备注带带宽，让 edgetunnel 节点名直接显示带宽（nodes.txt 行格式本身不变）
+            bandwidth = format_bandwidth(node.get("speed_bps"))
+            remark = f"{name}-{kind}-{counters[kind_key]:02d}"
+            if bandwidth:
+                remark = f"{remark}-{bandwidth}"
+            lines.append(f"{entry}#{sanitize_remark(remark)}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
