@@ -101,6 +101,8 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("CHECK_DEADLINE", "60")
     monkeypatch.setenv("HTTP_TIMEOUT", "5")
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    # 池取源默认开启，但集成测试用本地假源，不打真池（extra 里可覆盖）
+    monkeypatch.setenv("USE_POOL", "0")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
     for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO"):
